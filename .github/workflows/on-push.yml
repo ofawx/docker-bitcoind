@@ -8,53 +8,99 @@ on:
     branches:
       - master
 
+permissions:
+  contents: read
+
 env:
-  DOCKER_CLI_EXPERIMENTAL: enabled
+  IMAGE: docker.io/ofawx/bitcoind
 
 jobs:
   build:
-    name: Build bitcoind image
+    name: Build and test bitcoind image
     runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      # Keyless cosign signing: GitHub's OIDC token proves this workflow ran.
+      id-token: write
     steps:
-      - name: Login to Docker Hub
-        run: echo "${{ secrets.DOCKER_PASSWORD }}" | docker login -u "${{ secrets.DOCKER_USERNAME }}" --password-stdin
-
       - name: Checkout project
-        uses: actions/checkout@v2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Set VERSION from env
-        run: echo "VERSION=$(cat VERSION)" >> $GITHUB_ENV
+      - name: Set VERSION and PLATFORMS from files
+        run: |
+          echo "VERSION=$(cat VERSION)" >> "$GITHUB_ENV"
+          echo "PLATFORMS=$(paste -sd, PLATFORMS)" >> "$GITHUB_ENV"
 
       - name: Set up QEMU
-        uses: docker/setup-qemu-action@v1
-        id: qemu
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
 
-      - name: Setup Docker buildx action
-        uses: docker/setup-buildx-action@v1
-        id: buildx
-
-      - name: Show available Docker buildx platforms
-        run: echo ${{ steps.buildx.outputs.platforms }}
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Test build in x64
         run: |
           docker buildx build \
-          --platform linux/amd64 \
-          --build-arg VERSION=${{ env.VERSION }} \
-          --tag ${{ secrets.DOCKER_USERNAME }}/bitcoind:test \
-          --output "type=docker" .
-      
+            --platform linux/amd64 \
+            --build-arg VERSION="$VERSION" \
+            --tag bitcoind:test \
+            --load .
+
       - name: Test build okay
+        run: docker run --rm bitcoind:test --version | grep "v$VERSION"
+
+      - name: Smoke test DNS seeds
         run: |
-          docker run --rm ${{ secrets.DOCKER_USERNAME }}/bitcoind:test --version \
-          | grep ${{ env.VERSION }}
+          docker run -d --name smoke bitcoind:test \
+            -dnsseed=1 -forcednsseed=1 -fixedseeds=0 -listen=0
+          pattern='(^|[^0-9])[1-9][0-9]* addresses found from DNS seeds'
+          for _ in $(seq 1 30); do
+            if docker logs smoke 2>&1 | grep -Eq "$pattern"; then
+              docker logs smoke 2>&1 | grep -E 'DNS seed'
+              docker rm -f smoke >/dev/null
+              exit 0
+            fi
+            sleep 5
+          done
+          docker logs smoke 2>&1 | tail -n 50
+          docker rm -f smoke >/dev/null
+          echo "No addresses found from DNS seeds" >&2
+          exit 1
+
+      - name: Login to Docker Hub
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/master' }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
 
       - name: Build multiarch and push to Docker Hub
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
-        run: |
-          docker buildx build \
-          --platform $(cat PLATFORMS | tr '\n' ',') \
-          --build-arg VERSION=${{ env.VERSION }} \
-          --tag ${{ secrets.DOCKER_USERNAME }}/bitcoind:${{ env.VERSION }} \
-          --tag ${{ secrets.DOCKER_USERNAME }}/bitcoind \
-          --output "type=registry" .
+        id: push
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/master' }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ env.PLATFORMS }}
+          build-args: VERSION=${{ env.VERSION }}
+          tags: |
+            ${{ env.IMAGE }}:${{ env.VERSION }}
+            ${{ env.IMAGE }}:latest
+          # SLSA provenance (with full build details) and an SPDX SBOM,
+          # attached to the image index alongside the platform images.
+          provenance: mode=max
+          sbom: true
+          push: true
+
+      - name: Install cosign
+        if: ${{ steps.push.outcome == 'success' }}
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Signs the index digest, which covers every platform image and the
+      # attestations above. The signature is logged in Sigstore's Rekor.
+      - name: Sign image
+        if: ${{ steps.push.outcome == 'success' }}
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$IMAGE@$DIGEST"

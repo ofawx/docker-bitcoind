@@ -1,0 +1,12 @@
+version: 2
+updates:
+  # Base images are pinned by digest; this bumps the digest (and minor tag).
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  # Actions are pinned by commit SHA; this bumps the SHA and its version comment.
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
