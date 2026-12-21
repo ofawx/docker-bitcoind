@@ -22,7 +22,7 @@ docker buildx imagetools inspect docker.io/ofawx/bitcoind:core-latest --format '
 docker buildx imagetools inspect docker.io/ofawx/bitcoind:core-latest --format '{{ json .SBOM }}'
 ```
 
-A signature shows which workflow run and commit built an image. It does not make the build reproducible: the image is compiled with Alpine's toolchain, not upstream's Guix build, so rebuilding it won't give bit-identical binaries.
+A signature shows which workflow run and commit built an image. It does not make the build reproducible: the image is compiled with Debian's GCC (cross-compiling for arm64), not upstream's Guix build, so rebuilding it won't give bit-identical binaries.
 
 ## Tags
 
