@@ -34,7 +34,7 @@ A signature shows which workflow run and commit built an image. It does not make
 
 Point releases carry backported fixes only. Breaking changes come with a new major version, so a major tag gets fixes without moving you to a new major version.
 
-The newest release of each older major version is being added, with a major tag (`:28`, `:29`, ...) for each. As each is published, `:latest` moves up to it, until it reaches the newest release. On the way it will pass 30.0, which removed legacy wallets: if you use `:latest` with a wallet, read the next section now. To choose when you move, use a major or exact version tag instead.
+The newest release of each older major version is being added, with a major tag (`:28`, `:29`, ...) for each. As each is published, `:latest` moves up to it, until it reaches the newest release. It is now past 30.0, which removed legacy wallets: if you use `:latest` with a wallet, read the next section before updating. To choose when you move, use a major or exact version tag instead.
 
 ## Upgrading from 28.x or 29.x to 30.0 or later
 
