@@ -333,6 +333,30 @@ jobs:
             exit 1
           fi
 
+  tag:
+    name: Tag the commit vVERSION
+    needs: [plan, merge]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: v${{ needs.plan.outputs.version }}
+        run: |
+          existing="$(git ls-remote "https://github.com/$REPO.git" "refs/tags/$TAG" | cut -f1)"
+          if [ "$existing" = "$GITHUB_SHA" ]; then
+            echo "$TAG is already on this commit"
+          elif [ -n "$existing" ]; then
+            echo "::error::$TAG is already on $existing"
+            exit 1
+          else
+            gh api "repos/$REPO/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --jq .ref
+          fi
+
   aliases:
     name: Point major tags and :latest at their releases
     needs: [plan, mirror]

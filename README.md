@@ -63,7 +63,7 @@ Bitcoin Core fixes only its recent major versions; see its [lifecycle page](http
 
 ## Releases
 
-- Merging a new `VERSION` to `master` builds, tests and publishes that version, once: a version that is already published is never rebuilt, so its digest never changes under anyone who pinned or verified it. Other changes to `master` publish nothing.
+- Merging a new `VERSION` to `master` builds, tests and publishes that version and tags the commit `vX.Y`, once: a version that is already published is never rebuilt, so its digest never changes under anyone who pinned or verified it. Other changes to `master` publish nothing.
 - A later release of an older major version is published the same way from an `N.x` branch. For 28.5, cut `28.x` from the 28.4 commit, bring over the current workflow from `master`, and bump `VERSION`.
 - After each publish, the workflow points every major tag at the newest signed `X.Y` of that major. It recomputes them from what is published, so they never go backwards.
 - For now, publishing a release moves `:latest` up to that release, never backwards. Publish one release at a time and let it finish. Running the workflow by hand on `master` moves `:latest` to the highest signed release.
