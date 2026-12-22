@@ -263,10 +263,71 @@ jobs:
           fi
           cosign sign --yes "$GHCR_IMAGE@$DIGEST"
 
+  # Manual runs only: copies VERSION to GHCR if it is on Docker Hub but missing
+  # or unsigned there.
+  mirror:
+    name: Mirror a published :VERSION to GHCR
+    needs: plan
+    if: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.publish != 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      REPO: ${{ github.repository }}
+    steps:
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Install cosign
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.DOCKER_USERNAME }}
+          password: ${{ secrets.DOCKER_PASSWORD }}
+
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Copy and sign
+        run: |
+          signed() { # image@digest
+            cosign verify "$1" \
+              --certificate-identity-regexp "^https://github[.]com/$REPO/[.]github/workflows/on-push[.]yml@refs/heads/(master|${VERSION%.*}[.]x|v${VERSION/./[.]})$" \
+              --certificate-oidc-issuer https://token.actions.githubusercontent.com \
+              > /dev/null 2>&1
+          }
+          digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          if ! signed "$IMAGE@$digest"; then
+            echo "::error::$IMAGE:$VERSION is not signed by this workflow; not mirroring it"
+            exit 1
+          fi
+          copied="$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
+          if [ "$copied" = "$digest" ] && signed "$GHCR_IMAGE@$digest"; then
+            echo "$GHCR_IMAGE:$VERSION is already mirrored and signed"
+            exit 0
+          fi
+          docker buildx imagetools create --tag "$GHCR_IMAGE:$VERSION" "$IMAGE@$digest"
+          copied="$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          if [ "$copied" != "$digest" ]; then
+            echo "::error::$GHCR_IMAGE:$VERSION ($copied) does not match $IMAGE:$VERSION ($digest)"
+            exit 1
+          fi
+          cosign sign --yes "$GHCR_IMAGE@$digest"
+
   aliases:
     name: Point major tags and :latest at their releases
-    needs: [plan, merge]
-    if: ${{ always() && (needs.merge.result == 'success' || github.event_name == 'workflow_dispatch') }}
+    needs: [plan, merge, mirror]
+    if: ${{ always() && (needs.merge.result == 'success' || needs.mirror.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # One at a time. Each run recomputes every alias from what is published,
