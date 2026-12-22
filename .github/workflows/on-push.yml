@@ -9,9 +9,7 @@ name: Build and publish
 # After each publish, the aliases job points every major tag (:28, :29, ...)
 # at the highest signed X.Y of that major. Point releases don't break wallets
 # or RPCs, so a major tag is safe to follow; moving to a new major is a
-# deliberate step. For now, each publish moves :latest up to that release,
-# never backwards, so it passes through the major versions one at a time. A
-# manual run on master moves it to the highest signed release.
+# deliberate step. :latest follows the highest signed release of any major.
 on:
   push:
     branches:
@@ -359,8 +357,8 @@ jobs:
 
   aliases:
     name: Point major tags and :latest at their releases
-    needs: [plan, mirror]
-    if: ${{ always() && (needs.mirror.result == 'success') }}
+    needs: mirror
+    if: ${{ always() && needs.mirror.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # One at a time. Each run recomputes every alias from what is published,
@@ -397,8 +395,6 @@ jobs:
       - name: Update aliases
         env:
           REPO: ${{ github.repository }}
-          # The release just published; empty on a manual run.
-          PUBLISHED: ${{ github.event_name == 'push' && needs.plan.outputs.version || '' }}
         run: |
           digest_of() { # image tag
             docker buildx imagetools inspect "$1:$2" --format '{{.Manifest.Digest}}' 2>/dev/null
@@ -448,22 +444,6 @@ jobs:
           done < <(cut -d. -f1 published | sort -un)
           # Majors are visited in ascending order, so this is the highest
           # signed release of any major.
-          target="${PUBLISHED:-${highest% *}}"
-          if [ -n "$target" ]; then
-            latest="$(digest_of "$IMAGE" latest || true)"
-            current=""
-            while read -r version; do
-              if [ "$(digest_of "$IMAGE" "$version")" = "$latest" ]; then
-                current="$version"
-              fi
-            done < <(awk -F. -v min="$MIN_ALIAS_MAJOR" '$1 >= min' published)
-            if [ -z "$current" ]; then
-              echo "::error:::latest matches no published release; not moving it"
-              exit 1
-            fi
-            if [ "$(printf '%s\n' "$current" "$target" | sort -V | tail -n 1)" = "$target" ]; then
-              set_aliases latest "$(digest_of "$IMAGE" "$target")" "$target"
-            else
-              echo ":latest is at $current, past $target; leaving it"
-            fi
+          if [ -n "$highest" ]; then
+            set_aliases latest "${highest#* }" "${highest% *}"
           fi
