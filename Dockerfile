@@ -85,6 +85,7 @@ COPY --from=build /bitcoin/share/examples/bitcoin.conf /.bitcoin/bitcoin.conf
 
 VOLUME ["/.bitcoin"]
 
+LABEL org.opencontainers.image.source="https://github.com/ofawx/docker-bitcoind"
 EXPOSE 8332 8333 18332 18333 18444
 
 ENTRYPOINT ["/usr/local/bin/bitcoind", "-printtoconsole"]

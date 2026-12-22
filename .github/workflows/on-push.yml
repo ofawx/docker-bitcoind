@@ -7,8 +7,9 @@ name: Build and publish
 # After each publish, the aliases job points every major tag (:28, :29, ...)
 # at the highest signed X.Y of that major. Point releases don't break wallets
 # or RPCs, so a major tag is safe to follow; moving to a new major is a
-# deliberate step. :latest follows the major in LATEST_MAJOR, if set, and
-# :core-latest follows the highest signed release of any major.
+# deliberate step. For now, each publish moves :latest up to that release,
+# never backwards, so it passes through the major versions one at a time. A
+# manual run on master moves it to the highest signed release.
 # master holds the build for the next release branches and publishes nothing.
 on:
   push:
@@ -32,10 +33,7 @@ permissions:
 
 env:
   IMAGE: docker.io/ofawx/bitcoind
-  # Major whose newest release :latest follows. Empty: leave :latest where it
-  # is (28.1). "29" would make it follow the last line before 30.0, which
-  # removed legacy (BDB) wallets and uncapped OP_RETURN data by default.
-  LATEST_MAJOR: ""
+  GHCR_IMAGE: ghcr.io/ofawx/bitcoind
   # Majors before this have no signed images, so get no alias tags.
   MIN_ALIAS_MAJOR: 28
 
@@ -197,6 +195,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
+      packages: write
       # Keyless cosign signing: GitHub's OIDC token proves this workflow ran.
       id-token: write
     env:
@@ -218,6 +217,13 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       - name: Create :VERSION from the platform images
         working-directory: digests
         run: |
@@ -236,9 +242,19 @@ jobs:
       - name: Sign image
         run: cosign sign --yes "$IMAGE@$DIGEST"
 
+      - name: Mirror :VERSION to GHCR and sign it
+        run: |
+          docker buildx imagetools create --tag "$GHCR_IMAGE:$VERSION" "$IMAGE@$DIGEST"
+          copied="$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
+          if [ "$copied" != "$DIGEST" ]; then
+            echo "::error::$GHCR_IMAGE:$VERSION ($copied) does not match $IMAGE:$VERSION ($DIGEST)"
+            exit 1
+          fi
+          cosign sign --yes "$GHCR_IMAGE@$DIGEST"
+
   aliases:
-    name: Point major tags, :latest and :core-latest at their releases
-    needs: merge
+    name: Point major tags and :latest at their releases
+    needs: [plan, merge]
     if: ${{ always() && (needs.merge.result == 'success' || github.event_name == 'workflow_dispatch') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -249,6 +265,7 @@ jobs:
       cancel-in-progress: false
     permissions:
       contents: read
+      packages: write
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
@@ -262,6 +279,13 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
+      - name: Login to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
       # An alias is a copy of the index, so it has the same digest (and so
       # the same signature, provenance and SBOM) as the X.Y it points at.
       # Only images this workflow built and signed on their vX.Y branch are
@@ -269,27 +293,37 @@ jobs:
       - name: Update aliases
         env:
           REPO: ${{ github.repository }}
+          # The release just published; empty on a manual run.
+          PUBLISHED: ${{ github.event_name == 'push' && needs.plan.outputs.version || '' }}
         run: |
-          digest_of() {
-            docker buildx imagetools inspect "$IMAGE:$1" --format '{{.Manifest.Digest}}' 2>/dev/null
+          digest_of() { # image tag
+            docker buildx imagetools inspect "$1:$2" --format '{{.Manifest.Digest}}' 2>/dev/null
           }
-          set_alias() { # alias digest version
-            if [ "$(digest_of "$1")" = "$2" ]; then
-              echo ":$1 is already $3"
+          set_alias() { # image alias digest version
+            if [ "$(digest_of "$1" "$2")" = "$3" ]; then
+              echo "$1:$2 is already $4"
               return
             fi
-            docker buildx imagetools create --tag "$IMAGE:$1" "$IMAGE@$2"
-            if [ "$(digest_of "$1")" != "$2" ]; then
-              echo "::error::$IMAGE:$1 does not match $IMAGE:$3 ($2)"
+            docker buildx imagetools create --tag "$1:$2" "$1@$3"
+            if [ "$(digest_of "$1" "$2")" != "$3" ]; then
+              echo "::error::$1:$2 does not match $1:$4 ($3)"
               exit 1
             fi
-            echo ":$1 -> $3 ($2)"
+            echo "$1:$2 -> $4 ($3)"
           }
           signed() { # version digest
             cosign verify "$IMAGE@$2" \
               --certificate-identity "https://github.com/$REPO/.github/workflows/on-push.yml@refs/heads/v$1" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               > /dev/null 2>&1
+          }
+          set_aliases() { # alias digest version
+            set_alias "$IMAGE" "$1" "$2" "$3"
+            if [ "$(digest_of "$GHCR_IMAGE" "$3")" = "$2" ]; then
+              set_alias "$GHCR_IMAGE" "$1" "$2" "$3"
+            else
+              echo "::notice::$GHCR_IMAGE:$3 is not mirrored; leaving :$1 there as it is"
+            fi
           }
           # Works with any registry; skopeo reads the login above.
           skopeo list-tags "docker://$IMAGE" | jq -r '.Tags[]' \
@@ -298,19 +332,32 @@ jobs:
           while read -r major; do
             [ "$major" -ge "$MIN_ALIAS_MAJOR" ] || continue
             version="$(grep "^$major\." published | tail -n 1)"
-            digest="$(digest_of "$version")"
+            digest="$(digest_of "$IMAGE" "$version")"
             if ! signed "$version" "$digest"; then
               echo "::warning::$IMAGE:$version is not signed by its v$version branch; leaving :$major as it is"
               continue
             fi
-            set_alias "$major" "$digest" "$version"
-            if [ "$major" = "$LATEST_MAJOR" ]; then
-              set_alias latest "$digest" "$version"
-            fi
+            set_aliases "$major" "$digest" "$version"
             highest="$version $digest"
           done < <(cut -d. -f1 published | sort -un)
           # Majors are visited in ascending order, so this is the highest
           # signed release of any major.
-          if [ -n "$highest" ]; then
-            set_alias core-latest "${highest#* }" "${highest% *}"
+          target="${PUBLISHED:-${highest% *}}"
+          if [ -n "$target" ]; then
+            latest="$(digest_of "$IMAGE" latest || true)"
+            current=""
+            while read -r version; do
+              if [ "$(digest_of "$IMAGE" "$version")" = "$latest" ]; then
+                current="$version"
+              fi
+            done < <(awk -F. -v min="$MIN_ALIAS_MAJOR" '$1 >= min' published)
+            if [ -z "$current" ]; then
+              echo "::error:::latest matches no published release; not moving it"
+              exit 1
+            fi
+            if [ "$(printf '%s\n' "$current" "$target" | sort -V | tail -n 1)" = "$target" ]; then
+              set_aliases latest "$(digest_of "$IMAGE" "$target")" "$target"
+            else
+              echo ":latest is at $current, past $target; leaving it"
+            fi
           fi
