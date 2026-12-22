@@ -206,7 +206,6 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: read
-      packages: write
       # Keyless cosign signing: GitHub's OIDC token proves this workflow ran.
       id-token: write
     env:
@@ -228,13 +227,6 @@ jobs:
           username: ${{ secrets.DOCKER_USERNAME }}
           password: ${{ secrets.DOCKER_PASSWORD }}
 
-      - name: Login to GHCR
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
       - name: Create :VERSION from the platform images
         working-directory: digests
         run: |
@@ -253,37 +245,38 @@ jobs:
       - name: Sign image
         run: cosign sign --yes "$IMAGE@$DIGEST"
 
-      - name: Mirror :VERSION to GHCR and sign it
-        run: |
-          docker buildx imagetools create --tag "$GHCR_IMAGE:$VERSION" "$IMAGE@$DIGEST"
-          copied="$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
-          if [ "$copied" != "$DIGEST" ]; then
-            echo "::error::$GHCR_IMAGE:$VERSION ($copied) does not match $IMAGE:$VERSION ($DIGEST)"
-            exit 1
-          fi
-          cosign sign --yes "$GHCR_IMAGE@$DIGEST"
-
-  # Manual runs only: copies VERSION to GHCR if it is on Docker Hub but missing
-  # or unsigned there.
+  # Copies VERSION from Docker Hub to GHCR, after a publish or on a manual run.
+  # The signature is copied first, so that GHCR, which lists the newest upload
+  # first, shows the image above its signature. It is the same signature: it
+  # covers the digest, which is the same in both registries.
   mirror:
-    name: Mirror a published :VERSION to GHCR
-    needs: plan
-    if: ${{ github.event_name == 'workflow_dispatch' && needs.plan.outputs.publish != 'true' }}
+    name: Mirror :VERSION to GHCR
+    needs: [plan, merge]
+    if: ${{ always() && (needs.merge.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.plan.outputs.publish == 'false')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: read
       packages: write
-      id-token: write
     env:
       VERSION: ${{ needs.plan.outputs.version }}
       REPO: ${{ github.repository }}
+      CRANE_VERSION: v0.22.1
+      CRANE_SHA256: 0ab7a1d6932a213aed964ce97666c3077fe691c8606413674a8b3e0b9ec4cda0
     steps:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Install cosign
         uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      # Copies a manifest without the image it refers to.
+      - name: Install crane
+        run: |
+          curl -fsSL --retry 5 -o crane.tar.gz \
+            "https://github.com/google/go-containerregistry/releases/download/$CRANE_VERSION/go-containerregistry_Linux_x86_64.tar.gz"
+          echo "$CRANE_SHA256  crane.tar.gz" | sha256sum -c -
+          sudo tar -xzf crane.tar.gz -C /usr/local/bin crane
 
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -298,13 +291,13 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Copy and sign
+      - name: Copy the signature, then the image
         run: |
           signed() { # image@digest
             cosign verify "$1" \
               --certificate-identity-regexp "^https://github[.]com/$REPO/[.]github/workflows/on-push[.]yml@refs/heads/(master|${VERSION%.*}[.]x|v${VERSION/./[.]})$" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
-              > /dev/null 2>&1
+              > /dev/null
           }
           digest="$(docker buildx imagetools inspect "$IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
           if ! signed "$IMAGE@$digest"; then
@@ -312,22 +305,38 @@ jobs:
             exit 1
           fi
           copied="$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
-          if [ "$copied" = "$digest" ] && signed "$GHCR_IMAGE@$digest"; then
+          if [ "$copied" = "$digest" ] && signed "$GHCR_IMAGE@$digest" 2>/dev/null; then
             echo "$GHCR_IMAGE:$VERSION is already mirrored and signed"
             exit 0
           fi
+          # The signatures are the image's referrers on Docker Hub.
+          repo="${IMAGE#docker.io/}"
+          token="$(curl -fsSL "https://auth.docker.io/token?service=registry.docker.io&scope=repository:$repo:pull" | jq -r .token)"
+          signatures="$(curl -fsSL -H "Authorization: Bearer $token" \
+            "https://registry-1.docker.io/v2/$repo/referrers/$digest" \
+            | jq -r '.manifests[] | select(.artifactType // "" | startswith("application/vnd.dev.sigstore.bundle")) | .digest')"
+          if [ -z "$signatures" ]; then
+            echo "::error::found no signature of $IMAGE@$digest to copy"
+            exit 1
+          fi
+          for signature in $signatures; do
+            crane copy "$IMAGE@$signature" "$GHCR_IMAGE@$signature"
+          done
           docker buildx imagetools create --tag "$GHCR_IMAGE:$VERSION" "$IMAGE@$digest"
           copied="$(docker buildx imagetools inspect "$GHCR_IMAGE:$VERSION" --format '{{.Manifest.Digest}}')"
           if [ "$copied" != "$digest" ]; then
             echo "::error::$GHCR_IMAGE:$VERSION ($copied) does not match $IMAGE:$VERSION ($digest)"
             exit 1
           fi
-          cosign sign --yes "$GHCR_IMAGE@$digest"
+          if ! signed "$GHCR_IMAGE@$digest"; then
+            echo "::error::the signature of $GHCR_IMAGE:$VERSION does not verify"
+            exit 1
+          fi
 
   aliases:
     name: Point major tags and :latest at their releases
-    needs: [plan, merge, mirror]
-    if: ${{ always() && (needs.merge.result == 'success' || needs.mirror.result == 'success') }}
+    needs: [plan, mirror]
+    if: ${{ always() && (needs.mirror.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     # One at a time. Each run recomputes every alias from what is published,
