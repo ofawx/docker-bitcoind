@@ -1,22 +1,38 @@
-FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e AS build
+# The build stage always runs on the build machine's own architecture and
+# cross-compiles for the target, so multi-arch builds never compile under
+# QEMU emulation (which is what made arm64 builds slow and run out of RAM).
+FROM --platform=$BUILDPLATFORM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS build
 
-RUN apk --no-cache add \
-        autoconf \
-        automake \
-        bash \
-        boost-dev \
-        coreutils \
+ARG TARGETARCH
+ARG VERSION
+# Parallel compile jobs; default is one per CPU. Each C++ job can take
+# 1-1.5 GB of RAM, so pass e.g. --build-arg JOBS=2 on small machines.
+ARG JOBS=
+
+RUN case "$TARGETARCH" in \
+        amd64) echo x86_64-linux-gnu > /host ;; \
+        arm64) echo aarch64-linux-gnu > /host ;; \
+        *) echo "unsupported TARGETARCH: $TARGETARCH" >&2; exit 1 ;; \
+    esac; \
+    HOST=$(cat /host); \
+    apt-get update && apt-get install -y --no-install-recommends \
+        bison \
+        build-essential \
+        ca-certificates \
         cmake \
         curl \
-        git \
         gnupg \
-        libevent-dev \
-        libffi-dev \
-        libtool \
-        openssl-dev \
-    && apk --no-cache add --update alpine-sdk build-base
-
-ARG VERSION
+        make \
+        patch \
+        pkg-config \
+        python3 \
+        xz-utils \
+    && if ! command -v "$HOST-g++" >/dev/null; then \
+        apt-get install -y --no-install-recommends \
+            "g++-$(echo "$HOST" | tr _ -)" \
+            "binutils-$(echo "$HOST" | tr _ -)"; \
+    fi \
+    && rm -rf /var/lib/apt/lists/*
 
 # Builder keys from bitcoin-core/guix.sigs; see keys/README.md.
 COPY keys/ /keys/
@@ -53,34 +69,31 @@ RUN set -eu; \
 
 WORKDIR /bitcoin
 
-RUN cd /bitcoin/depends; make NO_QT=1 -j"$(($(nproc)+1))"
+# Static dependencies (boost, libevent, zeromq, sqlite), no GUI, IPC or USDT.
+# depends checks each download against the hashes in depends/packages/*.mk.
+RUN make -C depends -j"${JOBS:-$(nproc)}" HOST="$(cat /host)" \
+        NO_QT=1 NO_QR=1 NO_IPC=1 NO_USDT=1
 
-# zlib.net only serves the newest release, so fetch from the GitHub release.
-# The hash is of the tarball signed by Mark Adler (key 783FCD8E58BCAFBA).
-RUN wget https://github.com/madler/zlib/releases/download/v1.4/zlib-1.4.tar.gz && \
-    echo "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584  zlib-1.4.tar.gz" | sha256sum -c && \
-    mkdir -p /usr/src && tar zxf zlib-1.4.tar.gz -C /usr/src && \
-    cd /usr/src/zlib-1.4 && ./configure && make -j"$(($(nproc)+1))" && make -j"$(($(nproc)+1))" install
-
-RUN export CONFIG_SITE=/bitcoin/depends/$(/bitcoin/depends/config.guess)/share/config.site && \
-    cd /bitcoin; ./autogen.sh; \
-    ./configure --disable-ccache \
-    --disable-maintainer-mode \
-    --disable-dependency-tracking \
-    --enable-reduce-exports --disable-bench \
-    --disable-tests \
-    --disable-gui-tests \
-    --without-gui \
-    --without-miniupnpc \
-    CFLAGS="-O2 -g0 --static -static -fPIC" \
-    CXXFLAGS="-O2 -g0 --static -static -fPIC" \
-    LDFLAGS="-s -static-libgcc -static-libstdc++ -Wl,-O2"
-
-RUN make -j"$(($(nproc)+1))" && \
-    make -j"$(($(nproc)+1))" install
+# Fully static binaries, so they run on the musl-based Alpine runtime image.
+RUN cmake -B build \
+        --toolchain "depends/$(cat /host)/toolchain.cmake" \
+        -DCMAKE_EXE_LINKER_FLAGS="-static" \
+        -DBUILD_TESTS=OFF \
+        -DBUILD_BENCH=OFF \
+        -DBUILD_GUI=OFF \
+        -DBUILD_BITCOIN_BIN=OFF \
+        -DBUILD_TX=ON \
+        -DBUILD_UTIL=ON \
+        -DENABLE_WALLET=ON \
+        -DBUILD_WALLET_TOOL=ON \
+        -DENABLE_IPC=OFF \
+        -DWITH_ZMQ=ON \
+        -DINSTALL_MAN=OFF \
+    && cmake --build build -j"${JOBS:-$(nproc)}" \
+    && cmake --install build --prefix /out --strip
 
 FROM alpine:3.25@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
-COPY --from=build /usr/local /usr/local
+COPY --from=build /out /usr/local
 COPY --from=build /bitcoin/share/examples/bitcoin.conf /.bitcoin/bitcoin.conf
 
 VOLUME ["/.bitcoin"]

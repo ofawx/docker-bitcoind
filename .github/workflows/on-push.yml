@@ -1,24 +1,26 @@
 name: Build and publish
 
-# Each vX.Y branch builds, tests and publishes ofawx/bitcoind:X.Y, once:
-# a tag that is already published is never rebuilt. Each platform builds
-# and is tested natively on its own runner, then the platform images are
-# merged into one signed index.
+# Merging a new VERSION to master builds, tests and publishes
+# ofawx/bitcoind:X.Y, once: a version that is already published is never
+# rebuilt, so other changes to master publish nothing. An N.x branch does the
+# same for a later release of an older major version. Each platform builds and
+# is tested natively on its own runner, then the platform images are merged
+# into one signed index.
 # After each publish, the aliases job points every major tag (:28, :29, ...)
 # at the highest signed X.Y of that major. Point releases don't break wallets
 # or RPCs, so a major tag is safe to follow; moving to a new major is a
 # deliberate step. For now, each publish moves :latest up to that release,
 # never backwards, so it passes through the major versions one at a time. A
 # manual run on master moves it to the highest signed release.
-# master holds the build for the next release branches and publishes nothing.
 on:
   push:
     branches:
       - master
-      - 'v*'
+      - '[0-9]+.x'
   pull_request:
     branches:
       - master
+      - '[0-9]+.x'
   workflow_dispatch:
 
 # Explicit bash runs every step with -eo pipefail, so a failing command in
@@ -40,11 +42,11 @@ env:
 jobs:
   plan:
     name: Plan
-    if: ${{ github.ref != 'refs/heads/master' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
       version: ${{ steps.plan.outputs.version }}
+      build: ${{ steps.plan.outputs.build }}
       publish: ${{ steps.plan.outputs.publish }}
       matrix: ${{ steps.plan.outputs.matrix }}
     steps:
@@ -53,8 +55,9 @@ jobs:
         with:
           persist-credentials: false
 
-      # Publish from vX.Y branches only, never from pull requests, and never
-      # over a tag that already exists: users pin and verify by digest.
+      # Pull requests build and test only. master and N.x branches publish
+      # VERSION, but never over a tag that already exists: users pin and
+      # verify by digest.
       - name: Decide what to build and whether to publish
         id: plan
         env:
@@ -70,31 +73,39 @@ jobs:
               runner: ({"linux/amd64": "ubuntu-24.04", "linux/arm64": "ubuntu-24.04-arm"}[.]
                        // error("no runner for \(.)"))
             })')"
+          build=true
           publish=false
-          case "$EVENT:$REF" in
-            pull_request:*) ;;
-            *:refs/heads/v*)
-              if [ "${REF#refs/heads/v}" != "$version" ]; then
-                echo "::error::Branch ${REF#refs/heads/} does not match VERSION $version"
+          if [ "$EVENT" != pull_request ]; then
+            case "$REF" in
+              refs/heads/master) ;;
+              "refs/heads/${version%%.*}.x") ;;
+              *)
+                echo "::error::$REF does not publish $version"
                 exit 1
-              fi
-              if docker buildx imagetools inspect "$IMAGE:$version" >/dev/null 2>&1; then
-                echo "::notice::$IMAGE:$version is already published; building and testing only"
-              else
-                publish=true
-              fi
-              ;;
-          esac
+                ;;
+            esac
+            # List the tags, so a registry error stops the run here instead
+            # of looking like an unpublished version.
+            tags="$(skopeo list-tags "docker://$IMAGE" | jq -r '.Tags[]')"
+            if grep -Fxq "$version" <<< "$tags"; then
+              echo "::notice::$IMAGE:$version is already published; nothing to build"
+              build=false
+            else
+              publish=true
+            fi
+          fi
           {
             echo "version=$version"
+            echo "build=$build"
             echo "publish=$publish"
             echo "matrix=$matrix"
           } >> "$GITHUB_OUTPUT"
-          echo "VERSION=$version PUBLISH=$publish MATRIX=$matrix"
+          echo "VERSION=$version BUILD=$build PUBLISH=$publish MATRIX=$matrix"
 
   build:
     name: Build and test ${{ matrix.platform }}
     needs: plan
+    if: ${{ needs.plan.outputs.build == 'true' }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 180
     strategy:
@@ -288,8 +299,7 @@ jobs:
 
       # An alias is a copy of the index, so it has the same digest (and so
       # the same signature, provenance and SBOM) as the X.Y it points at.
-      # Only images this workflow built and signed on their vX.Y branch are
-      # aliased.
+      # Only images this workflow built and signed are aliased.
       - name: Update aliases
         env:
           REPO: ${{ github.repository }}
@@ -311,9 +321,11 @@ jobs:
             fi
             echo "$1:$2 -> $4 ($3)"
           }
+          # Signed from master or the version's N.x branch; 28.4 and 32.1 were
+          # published from vX.Y branches.
           signed() { # version digest
             cosign verify "$IMAGE@$2" \
-              --certificate-identity "https://github.com/$REPO/.github/workflows/on-push.yml@refs/heads/v$1" \
+              --certificate-identity-regexp "^https://github[.]com/$REPO/[.]github/workflows/on-push[.]yml@refs/heads/(master|${1%.*}[.]x|v${1/./[.]})$" \
               --certificate-oidc-issuer https://token.actions.githubusercontent.com \
               > /dev/null 2>&1
           }
@@ -334,7 +346,7 @@ jobs:
             version="$(grep "^$major\." published | tail -n 1)"
             digest="$(digest_of "$IMAGE" "$version")"
             if ! signed "$version" "$digest"; then
-              echo "::warning::$IMAGE:$version is not signed by its v$version branch; leaving :$major as it is"
+              echo "::warning::$IMAGE:$version is not signed by this workflow; leaving :$major as it is"
               continue
             fi
             set_aliases "$major" "$digest" "$version"
