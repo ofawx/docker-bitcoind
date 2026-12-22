@@ -7,11 +7,11 @@ The build downloads the release source tarball from bitcoincore.org and uses it 
 
 ## Verifying an image
 
-Each `:X.Y` image is built on its `vX.Y` branch (`:28.1` on `master`, before release branches) and signed keylessly with [cosign](https://github.com/sigstore/cosign) by this repository's GitHub Actions workflow, and carries SLSA provenance and an SBOM. Moving tags (`:latest`, `:32`, ...) are the same image (same digest) as the `:X.Y` they point at, so they carry its signature. To check that an image was built by that workflow (with cosign 3 or later; cosign 2 doesn't find these signatures):
+Each `:X.Y` image is built from `master`, or from a branch for its major version or release, and signed keylessly with [cosign](https://github.com/sigstore/cosign) by this repository's GitHub Actions workflow, and carries SLSA provenance and an SBOM. Moving tags (`:latest`, `:32`, ...) are the same image (same digest) as the `:X.Y` they point at, so they carry its signature. To check that an image was built by that workflow (with cosign 3 or later; cosign 2 doesn't find these signatures):
 
 ```sh
 cosign verify docker.io/ofawx/bitcoind:32 \
-  --certificate-identity-regexp '^https://github.com/ofawx/docker-bitcoind/.github/workflows/on-push.yml@refs/heads/(master|v[0-9]+[.][0-9]+)$' \
+  --certificate-identity-regexp '^https://github.com/ofawx/docker-bitcoind/.github/workflows/on-push.yml@refs/heads/(master|[0-9]+[.]x|v[0-9]+[.][0-9]+)$' \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
 
@@ -22,7 +22,7 @@ docker buildx imagetools inspect docker.io/ofawx/bitcoind:32 --format '{{ json .
 docker buildx imagetools inspect docker.io/ofawx/bitcoind:32 --format '{{ json .SBOM }}'
 ```
 
-A signature shows which workflow run and commit built an image. It does not make the build reproducible: the image is compiled with Alpine's toolchain, not upstream's Guix build, so rebuilding it won't give bit-identical binaries.
+A signature shows which workflow run and commit built an image. It does not make the build reproducible: the image is compiled with Debian's GCC, not upstream's Guix build, so rebuilding it won't give bit-identical binaries.
 
 ## Tags
 
@@ -63,7 +63,7 @@ Bitcoin Core fixes only its recent major versions; see its [lifecycle page](http
 
 ## Releases
 
-- Each release published here has a `vX.Y` branch whose `VERSION` file says `X.Y`. Pushing it builds, tests and publishes `:X.Y`, once: a tag that is already published is never rebuilt, so its digest never changes under anyone who pinned or verified it.
+- Merging a new `VERSION` to `master` builds, tests and publishes that version, once: a version that is already published is never rebuilt, so its digest never changes under anyone who pinned or verified it. Other changes to `master` publish nothing.
+- A later release of an older major version is published the same way from an `N.x` branch. For 28.5, cut `28.x` from the 28.4 commit, bring over the current workflow from `master`, and bump `VERSION`.
 - After each publish, the workflow points every major tag at the newest signed `X.Y` of that major. It recomputes them from what is published, so they never go backwards.
-- For now, publishing a release moves `:latest` up to that release, never backwards. Push one release at a time and let it finish. Running the workflow by hand on `master` moves `:latest` to the highest signed release.
-- `master` holds the build that new release branches start from and publishes nothing. Cut a release branch from `master` and bump `VERSION`, so build fixes and base image bumps reach every line's next release. If a line needs a different build, cut from that line's previous branch instead.
+- For now, publishing a release moves `:latest` up to that release, never backwards. Publish one release at a time and let it finish. Running the workflow by hand on `master` moves `:latest` to the highest signed release.
